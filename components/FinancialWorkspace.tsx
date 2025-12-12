@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { ClientData, AccountLine, AccountType, WorkbenchTab, Inconsistency } from '../types';
 import { parseFinancialDocument, classifyAccounts, extractRegulatoryRules } from '../services/geminiService';
-import { ArrowLeft, UploadCloud, FileSpreadsheet, Loader2, AlertCircle, Save, FileText, Printer, Plus, Trash2, Edit3, Folder, FileMinus, BookOpen, CheckCircle, Upload } from 'lucide-react';
+import { ArrowLeft, UploadCloud, FileSpreadsheet, Loader2, AlertCircle, Save, FileText, Plus, Trash2, BookOpen, CheckCircle, Upload, FileType } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -12,6 +12,25 @@ interface Props {
   onBack: () => void;
 }
 
+// Interface for the hierarchical structure
+interface CategoryGroup {
+  name: string; // Rubro
+  accounts: AccountLine[];
+  total: number;
+}
+
+interface ChapterGroup {
+  name: string; // Capítulo
+  categories: CategoryGroup[];
+  total: number;
+}
+
+interface FinancialSection {
+  type: AccountType;
+  chapters: ChapterGroup[];
+  total: number;
+}
+
 const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
   const [tab, setTab] = useState<WorkbenchTab>('UPLOAD');
   const [loading, setLoading] = useState(false);
@@ -20,65 +39,60 @@ const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const normInputRef = useRef<HTMLInputElement>(null);
 
-  // --- Financial Calculations & Grouping ---
-  const groupedFinancials = useMemo(() => {
+  // --- Financial Hierarchy Builder ---
+  const financialHierarchy = useMemo(() => {
     
-    const groupByTypeAndCategory = (type: AccountType) => {
+    const buildHierarchy = (type: AccountType): FinancialSection => {
         const filtered = accounts.filter(a => a.type === type && !a.isGroup);
         
-        const groups: Record<string, AccountLine[]> = {};
+        // Group by Chapter
+        const chapterMap: Record<string, AccountLine[]> = {};
         filtered.forEach(acc => {
-            const cat = acc.category || 'Otros';
-            if (!groups[cat]) groups[cat] = [];
-            groups[cat].push(acc);
+            const chap = acc.chapter || 'SIN CAPÍTULO';
+            if (!chapterMap[chap]) chapterMap[chap] = [];
+            chapterMap[chap].push(acc);
         });
 
-        const orderMap: Record<string, number> = {
-            // Activo
-            'Caja y Bancos': 1, 'Inversiones': 2, 'Créditos por Ventas': 3, 'Otros Créditos': 4,
-            'Bienes de Cambio': 5, 'Bienes de Uso': 6, 'Activos Intangibles': 7,
-            // Pasivo
-            'Deudas Comerciales': 1, 'Deudas Bancarias': 2, 'Deudas Sociales y Fiscales': 3,
-            'Otras Deudas': 4, 'Previsiones': 5,
-            // PN
-            'Capital Social': 1, 'Reservas': 2, 'Resultados Acumulados': 3
+        const chapters: ChapterGroup[] = Object.keys(chapterMap).sort().map(chapName => {
+            const chapAccounts = chapterMap[chapName];
+            
+            // Group by Category within Chapter
+            const catMap: Record<string, AccountLine[]> = {};
+            chapAccounts.forEach(acc => {
+                const cat = acc.category || 'SIN RUBRO';
+                if (!catMap[cat]) catMap[cat] = [];
+                catMap[cat].push(acc);
+            });
+
+            const categories: CategoryGroup[] = Object.keys(catMap).sort().map(catName => ({
+                name: catName,
+                accounts: catMap[catName],
+                total: catMap[catName].reduce((sum, a) => sum + a.balance, 0)
+            }));
+
+            return {
+                name: chapName,
+                categories,
+                total: categories.reduce((sum, cat) => sum + cat.total, 0)
+            };
+        });
+
+        return {
+            type,
+            chapters,
+            total: chapters.reduce((sum, ch) => sum + ch.total, 0)
         };
-
-        const sortedCategories = Object.keys(groups).sort((a, b) => {
-            const orderA = orderMap[a] || 99;
-            const orderB = orderMap[b] || 99;
-            return orderA - orderB;
-        });
-
-        return sortedCategories.map(cat => ({
-            name: cat,
-            accounts: groups[cat],
-            total: groups[cat].reduce((sum, a) => sum + a.balance, 0)
-        }));
     };
 
-    const assets = groupByTypeAndCategory(AccountType.ASSET);
-    const liabilities = groupByTypeAndCategory(AccountType.LIABILITY);
-    const equity = groupByTypeAndCategory(AccountType.EQUITY);
-    const revenue = groupByTypeAndCategory(AccountType.REVENUE);
-    const expenses = groupByTypeAndCategory(AccountType.EXPENSE);
+    const assets = buildHierarchy(AccountType.ASSET);
+    const liabilities = buildHierarchy(AccountType.LIABILITY);
+    const equity = buildHierarchy(AccountType.EQUITY);
+    const revenue = buildHierarchy(AccountType.REVENUE);
+    const expenses = buildHierarchy(AccountType.EXPENSE);
 
-    const assetsTotal = assets.reduce((s, g) => s + g.total, 0);
-    const liabilitiesTotal = liabilities.reduce((s, g) => s + g.total, 0);
-    const equityTotal = equity.reduce((s, g) => s + g.total, 0);
-    const revenueTotal = revenue.reduce((s, g) => s + g.total, 0);
-    const expenseTotal = expenses.reduce((s, g) => s + g.total, 0);
+    const netResult = Math.abs(revenue.total) - Math.abs(expenses.total);
 
-    const netResult = Math.abs(revenueTotal) - Math.abs(expenseTotal);
-
-    return {
-        assets, assetsTotal,
-        liabilities, liabilitiesTotal,
-        equity, equityTotal,
-        revenue, revenueTotal,
-        expenses, expenseTotal,
-        netResult
-    };
+    return { assets, liabilities, equity, revenue, expenses, netResult };
   }, [accounts]);
 
   // --- Logic for Inconsistency Detection ---
@@ -113,19 +127,18 @@ const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
       try {
           const base64 = (reader.result as string).split(',')[1];
           
-          setLoadingMsg('Analizando estructura contable con IA...');
+          setLoadingMsg('Analizando Sumas y Saldos / Movimientos...');
           const mimeType = file.type || 'application/octet-stream';
           const rawAccounts = await parseFinancialDocument(base64, mimeType, file.name);
           
           if (rawAccounts.length === 0) {
-              throw new Error("No se encontraron cuentas en el archivo. Verifique el formato.");
+              throw new Error("No se encontraron cuentas en el archivo.");
           }
 
           setLoadingMsg(client.customRegulations 
-            ? 'Aplicando Normativa Personalizada y Clasificando...' 
-            : 'Clasificando según Normas CNV Estándar...');
+            ? 'Aplicando Jerarquía de Normativa Personalizada...' 
+            : 'Clasificando (Capítulo > Rubro)...');
             
-          // Pass the stored custom regulations if they exist
           const classifiedAccounts = await classifyAccounts(rawAccounts, client.customRegulations);
           
           setAccounts(classifiedAccounts);
@@ -146,23 +159,15 @@ const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
            if (fileInputRef.current) fileInputRef.current.value = '';
       }
     };
-
-    reader.onerror = () => {
-        alert("Error crítico al leer el archivo del disco.");
-        setLoading(false);
-        if (fileInputRef.current) fileInputRef.current.value = '';
-    };
-
     reader.readAsDataURL(file);
   };
 
-  // --- File Handling: Regulations ---
   const handleRegulationUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files?.length) return;
     const file = e.target.files[0];
     
     setLoading(true);
-    setLoadingMsg(`Procesando Normativa: ${file.name}...`);
+    setLoadingMsg(`Interpretando Normativa: ${file.name}...`);
 
     const reader = new FileReader();
     
@@ -171,7 +176,6 @@ const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
           const base64 = (reader.result as string).split(',')[1];
           const mimeType = file.type || 'application/pdf';
           
-          // Call service to extract rules
           const extractedRules = await extractRegulatoryRules(base64, mimeType);
           
           const updatedClient = {
@@ -179,7 +183,7 @@ const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
               customRegulations: extractedRules
           };
           onSave(updatedClient);
-          alert("Normativa procesada correctamente. Los próximos archivos contables que importes se clasificarán usando estas reglas.");
+          alert("Normativa procesada. El sistema ha aprendido la jerarquía (Capítulo -> Rubro).");
           
       } catch (err: any) {
           alert(`Error al procesar normativa: ${err.message}`);
@@ -191,7 +195,7 @@ const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
     reader.readAsDataURL(file);
   };
 
-  // --- Manual Editing Functions ---
+  // --- Manual Editing ---
   const handleAddAccount = () => {
     const newAccount: AccountLine = {
       id: crypto.randomUUID(),
@@ -201,6 +205,7 @@ const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
       credit: 0,
       balance: 0,
       type: AccountType.UNCLASSIFIED,
+      chapter: 'SIN CLASIFICAR',
       category: 'Otros',
       isGroup: false,
       manualOverride: true
@@ -230,82 +235,191 @@ const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
   };
 
   const handleSaveChanges = () => {
-    const updatedClient = {
-      ...client,
-      accounts: accounts,
-      lastUpdated: new Date().toISOString()
-    };
+    const updatedClient = { ...client, accounts: accounts, lastUpdated: new Date().toISOString() };
     onSave(updatedClient);
     alert("Cambios guardados correctamente.");
   };
 
-  // --- Exporting ---
+  // --- Exports: STRICT HIERARCHY ---
   const exportToExcel = () => {
-    const ws = XLSX.utils.json_to_sheet(accounts);
+    // We construct a specific "Excel Model" visual layout array
+    const data: any[][] = [];
+
+    // Header
+    data.push([client.name.toUpperCase()]);
+    data.push([`ESTADO DE SITUACIÓN PATRIMONIAL AL ${new Date().toLocaleDateString()}`]);
+    data.push([""]); // Spacer
+
+    const addSectionToData = (section: FinancialSection, sectionTitle: string) => {
+        data.push([sectionTitle, ""]); // Main Title
+        
+        section.chapters.forEach(chap => {
+            data.push(["  " + chap.name.toUpperCase(), ""]); // Chapter (Indent 1)
+            
+            chap.categories.forEach(cat => {
+                data.push(["    " + cat.name, ""]); // Category (Indent 2)
+                
+                cat.accounts.forEach(acc => {
+                     data.push(["      " + acc.name, Math.abs(acc.balance)]); // Account (Indent 3)
+                });
+                // Subtotal Category
+                data.push(["    TOTAL " + cat.name.toUpperCase(), Math.abs(cat.total)]); 
+            });
+            // Total Chapter
+            data.push(["  TOTAL " + chap.name.toUpperCase(), Math.abs(chap.total)]);
+            data.push([""]); // Spacer
+        });
+        // Total Section
+        data.push(["TOTAL " + sectionTitle, Math.abs(section.total)]);
+        data.push([""]);
+        data.push([""]);
+    };
+
+    addSectionToData(financialHierarchy.assets, "ACTIVO");
+    addSectionToData(financialHierarchy.liabilities, "PASIVO");
+    addSectionToData(financialHierarchy.equity, "PATRIMONIO NETO");
+
+    // Result Injection
+    data.push(["RESULTADO DEL EJERCICIO", financialHierarchy.netResult]);
+    data.push(["TOTAL PASIVO + P.N.", Math.abs(financialHierarchy.liabilities.total + financialHierarchy.equity.total + financialHierarchy.netResult)]);
+
+    const ws = XLSX.utils.aoa_to_sheet(data);
+    
+    // Simple Column width adj
+    ws['!cols'] = [{ wch: 50 }, { wch: 15 }];
+
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Balance");
-    XLSX.writeFile(wb, `AuditAI_${client.name}_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.utils.book_append_sheet(wb, ws, "Balance_Modelo");
+    XLSX.writeFile(wb, `AuditAI_Modelo_${client.name}.xlsx`);
   };
 
   const exportToPDF = () => {
     const doc = new jsPDF();
-    doc.setFontSize(16);
-    doc.text(`Balance General - ${client.name}`, 14, 20);
+    doc.setFontSize(14);
+    doc.text(client.name.toUpperCase(), 14, 15);
     doc.setFontSize(10);
-    doc.text(`Fecha: ${new Date().toLocaleDateString()}`, 14, 28);
-    
-    // Prepare data flat list but structured
+    doc.text(`EJERCICIO FINALIZADO EL ${new Date().toLocaleDateString()}`, 14, 22);
+
     const body: any[] = [];
-    
-    const addSection = (title: string, groups: {name: string, accounts: AccountLine[], total: number}[], total: number) => {
-        body.push([{content: title, colSpan: 2, styles: {fillColor: [220, 220, 220], fontStyle: 'bold'}}]);
-        groups.forEach(g => {
-             body.push([{content: g.name, colSpan: 2, styles: {fontStyle: 'bold', textColor: [0, 0, 100]}}]);
-             g.accounts.forEach(acc => {
-                 body.push([acc.name, Math.abs(acc.balance).toLocaleString('es-AR', {minimumFractionDigits: 2})]);
-             });
-             body.push([
-                 {content: `TOTAL ${g.name.toUpperCase()}`, styles: {fontStyle: 'bold', halign: 'right'}},
-                 {content: Math.abs(g.total).toLocaleString('es-AR', {minimumFractionDigits: 2}), styles: {fontStyle: 'bold'}}
-             ]);
+
+    const addSectionToPDF = (section: FinancialSection, title: string) => {
+        // Main Header
+        body.push([{content: title, colSpan: 2, styles: {fillColor: [40, 40, 40], textColor: 255, fontStyle: 'bold', halign: 'center'}}]);
+        
+        section.chapters.forEach(chap => {
+            // Chapter Header
+            body.push([{content: chap.name, colSpan: 2, styles: {fillColor: [220, 220, 220], fontStyle: 'bold'}}]);
+            
+            chap.categories.forEach(cat => {
+                 // Rubro Header
+                 body.push([{content: cat.name, colSpan: 2, styles: {fontStyle: 'bold', textColor: [0, 50, 100]}}]);
+                 
+                 // Accounts
+                 cat.accounts.forEach(acc => {
+                     body.push([
+                         {content: acc.name, styles: {cellPadding: {left: 5}}}, 
+                         Math.abs(acc.balance).toLocaleString('es-AR', {minimumFractionDigits: 2})
+                     ]);
+                 });
+
+                 // Rubro Total
+                 body.push([
+                     {content: `Total ${cat.name}`, styles: {fontStyle: 'bold', halign: 'right'}},
+                     {content: Math.abs(cat.total).toLocaleString('es-AR', {minimumFractionDigits: 2}), styles: {fontStyle: 'bold'}}
+                 ]);
+            });
+
+            // Chapter Total
+            body.push([
+                {content: `TOTAL ${chap.name}`, styles: {fillColor: [240, 240, 240], fontStyle: 'bold', halign: 'right'}},
+                {content: Math.abs(chap.total).toLocaleString('es-AR', {minimumFractionDigits: 2}), styles: {fillColor: [240, 240, 240], fontStyle: 'bold'}}
+            ]);
         });
-        body.push([
-            {content: `TOTAL ${title}`, styles: {fillColor: [50, 50, 50], textColor: [255,255,255], fontStyle: 'bold', halign: 'right'}},
-            {content: Math.abs(total).toLocaleString('es-AR', {minimumFractionDigits: 2}), styles: {fillColor: [50, 50, 50], textColor: [255,255,255], fontStyle: 'bold'}}
-        ]);
-        body.push([{content: '', colSpan: 2, styles: {minCellHeight: 5}}]); // Spacer
     };
 
-    addSection('ACTIVO', groupedFinancials.assets, groupedFinancials.assetsTotal);
-    addSection('PASIVO', groupedFinancials.liabilities, groupedFinancials.liabilitiesTotal);
-    addSection('PATRIMONIO NETO', groupedFinancials.equity, groupedFinancials.equityTotal);
+    addSectionToPDF(financialHierarchy.assets, "ACTIVO");
+    addSectionToPDF(financialHierarchy.liabilities, "PASIVO");
+    addSectionToPDF(financialHierarchy.equity, "PATRIMONIO NETO");
+
+    // Final result rows
+    body.push([{content: "", colSpan: 2, styles: {minCellHeight: 5}}]);
+    body.push([
+        {content: "RESULTADO DEL EJERCICIO", styles: {fontStyle: 'bold'}}, 
+        financialHierarchy.netResult.toLocaleString('es-AR', {minimumFractionDigits: 2})
+    ]);
+     body.push([
+        {content: "TOTAL PASIVO + PATRIMONIO NETO", styles: {fontStyle: 'bold', fillColor: [0,0,0], textColor: 255}}, 
+        (financialHierarchy.liabilities.total + financialHierarchy.equity.total + financialHierarchy.netResult).toLocaleString('es-AR', {minimumFractionDigits: 2})
+    ]);
 
     autoTable(doc, {
       body: body,
-      startY: 35,
+      startY: 30,
       columns: [{header: 'Concepto'}, {header: 'Importe', halign: 'right'}]
     });
     
-    doc.save(`Reporte_CNV_${client.name}.pdf`);
+    doc.save(`Balance_Presentacion_${client.name}.pdf`);
   };
+
+  // --- Render Helper for Reports Tab ---
+  const renderFinancialSection = (section: FinancialSection, title: string) => (
+    <div className="mb-8">
+        <h3 className="text-xl font-bold bg-slate-800 text-white p-2 pl-4 uppercase tracking-widest mb-4 border-l-4 border-sky-500">
+            {title}
+        </h3>
+        <div className="pl-2 pr-2 space-y-6">
+            {section.chapters.map((chap) => (
+                <div key={chap.name} className="mb-6">
+                    <h4 className="font-bold text-slate-700 uppercase border-b-2 border-slate-200 mb-4 pb-1 flex justify-between">
+                        <span>{chap.name}</span>
+                        <span className="text-slate-400 text-xs mt-1">Capítulo</span>
+                    </h4>
+                    
+                    <div className="pl-4 space-y-4">
+                        {chap.categories.map(cat => (
+                            <div key={cat.name}>
+                                <h5 className="font-bold text-sky-700 text-sm uppercase mb-2">{cat.name}</h5>
+                                <table className="w-full text-sm mb-2 border-l border-slate-200 ml-1 pl-2">
+                                    <tbody>
+                                        {cat.accounts.map(acc => (
+                                            <tr key={acc.id} className="border-b border-dashed border-slate-100 hover:bg-slate-50">
+                                                <td className="py-1 pl-3 text-slate-600">{acc.name}</td>
+                                                <td className="py-1 text-right font-mono text-slate-600 w-32">
+                                                    {Math.abs(acc.balance).toLocaleString('es-AR', {minimumFractionDigits: 2})}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                        <tr className="font-bold text-slate-800 bg-slate-50/50">
+                                            <td className="py-1 pl-3 text-right text-xs uppercase pt-2">Total {cat.name}</td>
+                                            <td className="py-1 text-right font-mono pt-2 border-t border-slate-300">
+                                                {Math.abs(cat.total).toLocaleString('es-AR', {minimumFractionDigits: 2})}
+                                            </td>
+                                        </tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        ))}
+                    </div>
+
+                    <div className="flex justify-between items-center bg-slate-100 p-2 rounded border border-slate-200 mt-2 font-bold text-sm text-slate-700">
+                        <span>TOTAL {chap.name}</span>
+                        <span>$ {Math.abs(chap.total).toLocaleString('es-AR', {minimumFractionDigits: 2})}</span>
+                    </div>
+                </div>
+            ))}
+        </div>
+        <div className="mt-4 flex justify-between items-center bg-slate-800 text-white p-3 font-bold text-lg rounded shadow-sm">
+            <span>TOTAL {title}</span>
+            <span>$ {Math.abs(section.total).toLocaleString('es-AR', {minimumFractionDigits: 2})}</span>
+        </div>
+    </div>
+  );
 
   return (
     <div className="flex flex-col h-full">
-      {/* Hidden File Inputs (Always Mounted) */}
-      <input 
-          type="file" 
-          ref={fileInputRef} 
-          className="hidden" 
-          accept=".pdf,.csv,.xlsx,.xls,.txt" 
-          onChange={handleFinancialUpload}
-      />
-      <input 
-          type="file" 
-          ref={normInputRef} 
-          className="hidden" 
-          accept=".pdf,.txt,.docx" 
-          onChange={handleRegulationUpload}
-      />
+      {/* Inputs */}
+      <input type="file" ref={fileInputRef} className="hidden" accept=".pdf,.csv,.xlsx,.xls,.txt" onChange={handleFinancialUpload} />
+      <input type="file" ref={normInputRef} className="hidden" accept=".pdf,.txt,.docx" onChange={handleRegulationUpload} />
 
       {/* Header */}
       <div className="flex items-center justify-between mb-6 shrink-0 bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
@@ -315,13 +429,15 @@ const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
           </button>
           <div>
             <h1 className="text-2xl font-bold text-slate-900">{client.name}</h1>
-            <p className="text-slate-500 text-sm">CUIT: {client.cuit} • {client.industry}</p>
+            <p className="text-slate-500 text-sm flex gap-2">
+                <span>CUIT: {client.cuit}</span>
+                <span>•</span>
+                <span>{client.industry}</span>
+            </p>
           </div>
         </div>
         
         <div className="flex items-center gap-3">
-          
-          {/* Global Regulation Button - High Visibility */}
           <button 
              onClick={() => normInputRef.current?.click()}
              className={`flex items-center gap-2 px-4 py-2 rounded-lg font-bold text-sm transition-all shadow-md transform hover:scale-105
@@ -329,14 +445,11 @@ const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
                   ? 'bg-emerald-600 text-white hover:bg-emerald-700' 
                   : 'bg-indigo-600 text-white hover:bg-indigo-700'}
              `}
-             title="Cargar Normativa CNV o Plan de Cuentas Personalizado"
           >
              {client.customRegulations ? <CheckCircle size={18} /> : <Upload size={18} />}
              {client.customRegulations ? 'Normativa Activa' : 'SUBIR NORMATIVA'}
           </button>
-
           <div className="h-8 w-px bg-slate-200 mx-1"></div>
-
           <div className="flex gap-1 bg-slate-100 p-1 rounded-lg">
             {(['UPLOAD', 'CLASSIFICATION', 'REPORTS', 'EXPORT'] as WorkbenchTab[]).map(t => (
               <button
@@ -354,477 +467,166 @@ const FinancialWorkspace: React.FC<Props> = ({ client, onSave, onBack }) => {
         </div>
       </div>
 
-      {/* Main Workspace Area */}
+      {/* Workspace */}
       <div className="flex-1 bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden flex flex-col relative mt-4">
-        
         {loading && (
-          <div className="absolute inset-0 bg-white/80 z-50 flex flex-col items-center justify-center">
+          <div className="absolute inset-0 bg-white/90 z-50 flex flex-col items-center justify-center backdrop-blur-sm">
             <Loader2 className="animate-spin text-corporate-600 mb-4" size={48} />
-            <p className="text-corporate-800 font-medium">{loadingMsg}</p>
+            <p className="text-corporate-800 font-medium text-lg">{loadingMsg}</p>
           </div>
         )}
 
-        {/* Tab: UPLOAD */}
+        {/* UPLOAD TAB */}
         {tab === 'UPLOAD' && (
           <div className="flex-1 p-8 bg-slate-50 overflow-y-auto">
             <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-8 h-full">
-              
-              {/* Main Action: Upload Financials */}
-              <div className="bg-white border-2 border-dashed border-corporate-200 rounded-xl flex flex-col items-center justify-center p-12 text-center hover:bg-corporate-50/30 transition-colors shadow-sm relative group h-full min-h-[400px]">
-                  <div className="w-20 h-20 bg-corporate-100 rounded-full flex items-center justify-center mb-6 text-corporate-600 group-hover:scale-110 transition-transform">
-                  <UploadCloud size={40} />
+              <div className="bg-white border-2 border-dashed border-corporate-200 rounded-xl flex flex-col items-center justify-center p-12 text-center hover:bg-corporate-50/30 transition-colors shadow-sm h-full min-h-[400px]">
+                  <div className="w-20 h-20 bg-corporate-100 rounded-full flex items-center justify-center mb-6 text-corporate-600">
+                    <UploadCloud size={40} />
                   </div>
-                  <h3 className="text-2xl font-bold text-slate-800 mb-2">1. Cargar Sumas y Saldos</h3>
-                  <p className="text-slate-500 max-w-sm mb-8">
-                      Sube el archivo principal con los datos contables (Excel, CSV, PDF). 
-                      El sistema detectará cuentas y saldos automáticamente.
+                  <h3 className="text-2xl font-bold text-slate-800 mb-2">1. Cargar Archivos</h3>
+                  <p className="text-slate-500 max-w-sm mb-6">
+                      Sube Sumas y Saldos, Mayores (Movimientos) o Balances en Excel, CSV, PDF o TXT.
                   </p>
-                  
-                  <button 
-                  onClick={() => fileInputRef.current?.click()}
-                  className="bg-corporate-600 text-white px-8 py-3 rounded-lg font-bold hover:bg-corporate-700 transition-colors shadow-lg hover:shadow-xl w-full max-w-xs"
-                  >
-                      Seleccionar Archivo Contable
+                  <div className="flex gap-2 mb-8">
+                     <span className="bg-gray-100 text-gray-600 px-2 py-1 rounded text-xs font-mono">.XLSX</span>
+                     <span className="bg-gray-100 text-gray-600 px-2 py-1 rounded text-xs font-mono">.CSV</span>
+                     <span className="bg-gray-100 text-gray-600 px-2 py-1 rounded text-xs font-mono">.PDF</span>
+                     <span className="bg-gray-100 text-gray-600 px-2 py-1 rounded text-xs font-mono">.TXT</span>
+                  </div>
+                  <button onClick={() => fileInputRef.current?.click()} className="bg-corporate-600 text-white px-8 py-3 rounded-lg font-bold hover:bg-corporate-700 transition-colors shadow-lg w-full max-w-xs">
+                      Seleccionar Archivo
                   </button>
               </div>
 
-              {/* Secondary Action: Upload Regulations */}
-              <div className={`bg-white border rounded-xl p-8 flex flex-col shadow-sm h-full min-h-[400px] transition-all
-                  ${client.customRegulations ? 'border-emerald-200 bg-emerald-50/20' : 'border-indigo-100'}
-              `}>
+              <div className={`bg-white border rounded-xl p-8 flex flex-col shadow-sm h-full min-h-[400px] transition-all ${client.customRegulations ? 'border-emerald-200 bg-emerald-50/20' : 'border-indigo-100'}`}>
                   <div className="flex items-center gap-3 mb-6 text-indigo-700">
-                      <div className="p-3 bg-indigo-100 rounded-lg">
-                        <BookOpen size={28} />
-                      </div>
-                      <h3 className="text-xl font-bold text-slate-900">2. Normativa y Criterios</h3>
+                      <div className="p-3 bg-indigo-100 rounded-lg"><BookOpen size={28} /></div>
+                      <h3 className="text-xl font-bold text-slate-900">2. Normativa (Plan de Cuentas)</h3>
                   </div>
-                  
                   <div className="flex-1">
-                      <p className="text-slate-600 mb-4 leading-relaxed">
-                          Si tu cliente requiere un Plan de Cuentas específico (CNV, Seguros, Bancos) o tienes un manual de cuentas propio, cárgalo aquí.
-                      </p>
-                      
-                      <div className="bg-slate-50 p-4 rounded-lg border border-slate-200 text-sm mb-6">
-                        <h4 className="font-semibold text-slate-800 mb-2">Estado Actual:</h4>
+                      <p className="text-slate-600 mb-4">Carga el Plan de Cuentas o Normativa (PDF/Doc) para que la IA estructure el balance según la jerarquía requerida (Capítulos y Rubros).</p>
+                      <div className="bg-white/50 p-4 rounded-lg border border-slate-200 text-sm mb-6">
+                        <h4 className="font-semibold text-slate-800 mb-2">Estado:</h4>
                         {client.customRegulations ? (
                            <div className="flex items-start gap-2 text-emerald-700">
                                <CheckCircle size={16} className="mt-0.5" />
-                               <div>
-                                 <p className="font-bold">Normativa Personalizada Activa</p>
-                                 <p className="opacity-80 text-xs mt-1">La IA usará estas reglas para clasificar las cuentas.</p>
-                                </div>
+                               <div><p className="font-bold">Normativa Personalizada Activa</p></div>
                            </div>
                         ) : (
                            <div className="flex items-start gap-2 text-slate-500">
                                <AlertCircle size={16} className="mt-0.5" />
-                               <p>Utilizando Normativa Estándar CNV (General).</p>
+                               <p>Utilizando Normativa Estándar CNV.</p>
                            </div>
                         )}
                       </div>
-
-                      <p className="text-xs text-slate-400 mb-2">Formatos soportados: PDF, TXT, DOCX.</p>
                   </div>
-
-                  <button 
-                      onClick={() => normInputRef.current?.click()}
-                      className={`w-full py-3 rounded-lg font-bold border transition-colors flex items-center justify-center gap-2
-                          ${client.customRegulations 
-                              ? 'bg-white border-emerald-300 text-emerald-700 hover:bg-emerald-50' 
-                              : 'bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-700 shadow-md'}
-                      `}
-                  >
-                      {client.customRegulations ? (
-                          <>
-                            <BookOpen size={18} /> Reemplazar Normativa
-                          </>
-                      ) : (
-                          <>
-                            <Upload size={18} /> CARGAR NORMATIVA
-                          </>
-                      )}
+                  <button onClick={() => normInputRef.current?.click()} className={`w-full py-3 rounded-lg font-bold border transition-colors flex items-center justify-center gap-2 ${client.customRegulations ? 'bg-white border-emerald-300 text-emerald-700' : 'bg-indigo-600 text-white border-indigo-600'}`}>
+                      {client.customRegulations ? 'Actualizar Normativa' : 'CARGAR NORMATIVA'}
                   </button>
               </div>
-
             </div>
           </div>
         )}
 
-        {/* Tab: CLASSIFICATION (Editor) */}
+        {/* CLASSIFICATION TAB */}
         {tab === 'CLASSIFICATION' && (
           <div className="flex flex-col h-full">
-            {/* Toolbar */}
             <div className="p-4 border-b border-slate-200 flex justify-between items-center bg-slate-50 shrink-0">
               <div className="flex items-center gap-4">
-                 <button 
-                   onClick={handleAddAccount}
-                   className="flex items-center gap-2 bg-corporate-600 hover:bg-corporate-700 text-white px-3 py-1.5 rounded-lg transition-colors font-medium text-sm shadow-sm"
-                 >
-                   <Plus size={16} /> Agregar Cuenta
-                 </button>
+                 <button onClick={handleAddAccount} className="flex items-center gap-2 bg-corporate-600 text-white px-3 py-1.5 rounded-lg text-sm shadow-sm"><Plus size={16} /> Agregar</button>
                  <div className="h-6 w-px bg-slate-200"></div>
                  <div className={`flex items-center gap-2 text-sm font-medium px-3 py-1 rounded-full border ${inconsistencies.length > 0 ? 'bg-amber-50 text-amber-600 border-amber-200' : 'bg-green-50 text-green-600 border-green-200'}`}>
-                    <AlertCircle size={16} />
-                    {inconsistencies.length > 0 ? `${inconsistencies.length} Alertas` : 'Balanceado'}
+                    <AlertCircle size={16} /> {inconsistencies.length > 0 ? `${inconsistencies.length} Alertas` : 'Balanceado'}
                  </div>
               </div>
-              
-              <div className="flex items-center gap-3">
-                
-                {/* Inline Regulation Button for Editor */}
-                <button 
-                  onClick={() => normInputRef.current?.click()}
-                  className="flex items-center gap-2 px-3 py-1.5 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-bold hover:bg-indigo-100"
-                  title="Cambiar Normativa de Clasificación"
-                >
-                    <BookOpen size={14} /> 
-                    {client.customRegulations ? 'Normativa: Personalizada' : 'Normativa: Estándar'}
-                </button>
-
-                <button 
-                    onClick={handleSaveChanges}
-                    className="flex items-center gap-2 text-corporate-700 hover:bg-corporate-50 px-3 py-1.5 rounded-lg transition-colors font-medium text-sm"
-                >
-                    <Save size={16} /> Guardar Cambios
-                </button>
-              </div>
+              <button onClick={handleSaveChanges} className="flex items-center gap-2 text-corporate-700 bg-corporate-50 px-4 py-2 rounded-lg font-medium text-sm"><Save size={16} /> Guardar</button>
             </div>
-
-            {/* Inconsistencies Banner */}
-            {inconsistencies.length > 0 && (
-              <div className="bg-amber-50 border-b border-amber-100 p-3 shrink-0">
-                {inconsistencies.map(inc => (
-                  <div key={inc.id} className="text-xs text-amber-800 flex items-center gap-2">
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-600"></span>
-                    {inc.message}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Data Grid */}
+            
             <div className="flex-1 overflow-auto">
               <table className="w-full text-sm text-left border-collapse">
                 <thead className="bg-slate-50 sticky top-0 z-10 shadow-sm text-xs uppercase text-slate-500 font-semibold">
                   <tr>
-                    <th className="p-3 border-b border-r border-slate-200 w-24">Código</th>
-                    <th className="p-3 border-b border-r border-slate-200 min-w-[200px]">Cuenta</th>
-                    <th className="p-3 border-b border-r border-slate-200 w-32">Rubro CNV</th>
-                    <th className="p-3 border-b border-r border-slate-200 w-32 text-right">Debe</th>
-                    <th className="p-3 border-b border-r border-slate-200 w-32 text-right">Haber</th>
-                    <th className="p-3 border-b border-r border-slate-200 w-32 text-right font-bold text-slate-700">Saldo</th>
-                    <th className="p-3 border-b border-r border-slate-200 w-48">Clasificación</th>
-                    <th className="p-3 border-b border-slate-200 w-12 text-center"></th>
+                    <th className="p-3 border-b w-24">Código</th>
+                    <th className="p-3 border-b min-w-[200px]">Subcuenta</th>
+                    <th className="p-3 border-b w-48 bg-indigo-50/50">Rubro (Categoría)</th>
+                    <th className="p-3 border-b w-48 bg-indigo-50/50">Capítulo (Jerarquía)</th>
+                    <th className="p-3 border-b w-32 text-right">Saldo</th>
+                    <th className="p-3 border-b w-32">Tipo</th>
+                    <th className="p-3 border-b w-10"></th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {accounts.map(acc => (
-                    <tr key={acc.id} className={`hover:bg-slate-50 group ${acc.isGroup ? 'bg-slate-100/50' : ''}`}>
-                      <td className="p-1 border-r border-slate-100">
-                         <input 
-                           value={acc.code} 
-                           onChange={(e) => handleManualEdit(acc.id, 'code', e.target.value)}
-                           className={`w-full px-2 py-1 bg-transparent outline-none rounded font-mono text-slate-600 text-xs ${acc.isGroup ? 'font-bold' : ''}`}
-                           placeholder="S/C"
-                         />
-                      </td>
-                      <td className="p-1 border-r border-slate-100">
-                        <input 
-                          value={acc.name} 
-                          onChange={(e) => handleManualEdit(acc.id, 'name', e.target.value)}
-                          className={`w-full px-2 py-1 bg-transparent outline-none rounded text-slate-800 ${acc.isGroup ? 'font-bold uppercase tracking-wide' : 'font-medium'}`}
-                        />
-                      </td>
-                      <td className="p-1 border-r border-slate-100">
-                         <input 
-                           value={acc.category} 
-                           onChange={(e) => handleManualEdit(acc.id, 'category', e.target.value)}
-                           className="w-full px-2 py-1 bg-transparent outline-none rounded text-xs text-slate-600"
-                         />
-                      </td>
-                      <td className="p-1 border-r border-slate-100">
-                        <input 
-                           type="number"
-                           value={acc.debit || ''}
-                           onChange={(e) => handleManualEdit(acc.id, 'debit', parseFloat(e.target.value) || 0)}
-                           className="w-full px-2 py-1 bg-transparent outline-none focus:bg-white focus:ring-1 focus:ring-corporate-200 rounded text-right font-mono text-slate-600"
-                           placeholder="0.00"
-                        />
-                      </td>
-                      <td className="p-1 border-r border-slate-100">
-                        <input 
-                           type="number"
-                           value={acc.credit || ''}
-                           onChange={(e) => handleManualEdit(acc.id, 'credit', parseFloat(e.target.value) || 0)}
-                           className="w-full px-2 py-1 bg-transparent outline-none focus:bg-white focus:ring-1 focus:ring-corporate-200 rounded text-right font-mono text-slate-600"
-                           placeholder="0.00"
-                        />
-                      </td>
-                      <td className="p-1 border-r border-slate-100 bg-slate-50">
-                        <input 
-                           type="number"
-                           value={acc.balance}
-                           onChange={(e) => handleManualEdit(acc.id, 'balance', parseFloat(e.target.value))}
-                           className={`w-full px-2 py-1 bg-transparent outline-none text-right font-mono font-bold ${acc.balance < 0 ? 'text-red-600' : 'text-slate-800'}`}
-                        />
-                      </td>
-                      <td className="p-1 border-r border-slate-100">
-                        <select 
-                          value={acc.type}
-                          onChange={(e) => handleManualEdit(acc.id, 'type', e.target.value)}
-                          className={`w-full text-xs font-medium px-2 py-1.5 rounded border-0 outline-none cursor-pointer appearance-none
-                            ${acc.type === AccountType.ASSET ? 'bg-green-100 text-green-800' : ''}
-                            ${acc.type === AccountType.LIABILITY ? 'bg-red-100 text-red-800' : ''}
-                            ${acc.type === AccountType.EQUITY ? 'bg-blue-100 text-blue-800' : ''}
-                            ${acc.type === AccountType.REVENUE ? 'bg-teal-100 text-teal-800' : ''}
-                            ${acc.type === AccountType.EXPENSE ? 'bg-orange-100 text-orange-800' : ''}
-                            ${acc.type === AccountType.UNCLASSIFIED ? 'bg-gray-200 text-gray-600' : ''}
-                          `}
-                        >
-                          {Object.values(AccountType).map(t => (
-                            <option key={t} value={t}>{t}</option>
-                          ))}
+                    <tr key={acc.id} className="hover:bg-slate-50 group">
+                      <td className="p-1"><input value={acc.code} onChange={e => handleManualEdit(acc.id, 'code', e.target.value)} className="w-full px-2 py-1 bg-transparent outline-none font-mono text-xs" /></td>
+                      <td className="p-1"><input value={acc.name} onChange={e => handleManualEdit(acc.id, 'name', e.target.value)} className="w-full px-2 py-1 bg-transparent outline-none font-medium" /></td>
+                      <td className="p-1 bg-indigo-50/10"><input value={acc.category} onChange={e => handleManualEdit(acc.id, 'category', e.target.value)} className="w-full px-2 py-1 bg-transparent outline-none text-xs text-indigo-700" /></td>
+                      <td className="p-1 bg-indigo-50/10"><input value={acc.chapter} onChange={e => handleManualEdit(acc.id, 'chapter', e.target.value)} className="w-full px-2 py-1 bg-transparent outline-none text-xs text-indigo-900 font-semibold" /></td>
+                      <td className="p-1"><input type="number" value={acc.balance} onChange={e => handleManualEdit(acc.id, 'balance', parseFloat(e.target.value))} className={`w-full px-2 py-1 bg-transparent outline-none text-right font-mono font-bold ${acc.balance < 0 ? 'text-red-600' : 'text-slate-800'}`} /></td>
+                      <td className="p-1">
+                        <select value={acc.type} onChange={e => handleManualEdit(acc.id, 'type', e.target.value)} className="w-full text-xs px-1 py-1 bg-transparent outline-none">
+                          {Object.values(AccountType).map(t => <option key={t} value={t}>{t}</option>)}
                         </select>
                       </td>
-                      <td className="p-1 text-center">
-                        <button 
-                            onClick={() => handleDeleteAccount(acc.id)}
-                            className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors opacity-0 group-hover:opacity-100"
-                            title="Eliminar cuenta"
-                        >
-                            <Trash2 size={14} />
-                        </button>
-                      </td>
+                      <td className="p-1 text-center"><button onClick={() => handleDeleteAccount(acc.id)} className="p-1 text-slate-400 hover:text-red-600"><Trash2 size={14} /></button></td>
                     </tr>
                   ))}
-                  {accounts.length === 0 && (
-                      <tr>
-                          <td colSpan={8} className="p-8 text-center text-slate-400">
-                              No hay cuentas registradas. Importa un archivo o agrega una manualmente.
-                          </td>
-                      </tr>
-                  )}
                 </tbody>
               </table>
             </div>
           </div>
         )}
 
-        {/* Tab: REPORTS (VERTICAL BALANCE SHEET) */}
+        {/* REPORTS TAB */}
         {tab === 'REPORTS' && (
           <div className="flex-1 overflow-auto bg-gray-100 p-8 flex justify-center">
-            {/* Paper Container */}
-            <div className="w-full max-w-4xl bg-white shadow-xl min-h-[29.7cm] p-12 text-slate-900 relative">
-                
-                <button 
-                    onClick={() => window.print()} 
-                    className="absolute top-8 right-8 print:hidden text-slate-400 hover:text-slate-800 transition-colors"
-                >
-                    <Printer size={24} />
-                </button>
-
-                {/* Header */}
-                <div className="text-center mb-10 border-b-2 border-slate-900 pb-6">
+            <div className="w-full max-w-4xl bg-white shadow-xl min-h-[29.7cm] p-12 text-slate-900">
+                <div className="text-center mb-10 border-b-4 border-slate-900 pb-6">
                     <h2 className="text-3xl font-bold uppercase tracking-widest mb-2">{client.name}</h2>
                     <p className="text-sm font-semibold uppercase text-slate-500 tracking-wide">
-                        Estados Contables al {new Date().toLocaleDateString('es-AR')}
+                        Estados Contables (Modelo Normativo)
                     </p>
                 </div>
-
-                {/* Vertical Balance Structure */}
-                <div className="space-y-12">
+                <div className="space-y-4">
+                    {renderFinancialSection(financialHierarchy.assets, "ACTIVO")}
+                    {renderFinancialSection(financialHierarchy.liabilities, "PASIVO")}
+                    {renderFinancialSection(financialHierarchy.equity, "PATRIMONIO NETO")}
                     
-                    {/* ACTIVO */}
-                    <section>
-                        <h3 className="text-xl font-bold bg-slate-800 text-white p-2 pl-4 uppercase tracking-widest mb-4">
-                            ACTIVO
-                        </h3>
-                        <div className="pl-4 pr-2 space-y-6">
-                            {groupedFinancials.assets.map((rubro) => (
-                                <div key={rubro.name}>
-                                    <h4 className="font-bold text-slate-800 uppercase border-b border-slate-300 mb-2">
-                                        {rubro.name}
-                                    </h4>
-                                    <table className="w-full text-sm mb-2">
-                                        <tbody>
-                                            {rubro.accounts.map(acc => (
-                                                <tr key={acc.id} className="border-b border-dashed border-slate-100">
-                                                    <td className="py-1 pl-2 text-slate-600">{acc.name}</td>
-                                                    <td className="py-1 text-right font-mono text-slate-500">
-                                                        {Math.abs(acc.balance).toLocaleString('es-AR', {minimumFractionDigits: 2})}
-                                                    </td>
-                                                </tr>
-                                            ))}
-                                            <tr className="font-bold text-slate-800 bg-slate-50">
-                                                <td className="py-1 pl-2 text-right uppercase text-xs pt-2">Total {rubro.name}</td>
-                                                <td className="py-1 text-right font-mono pt-2">
-                                                    {Math.abs(rubro.total).toLocaleString('es-AR', {minimumFractionDigits: 2})}
-                                                </td>
-                                            </tr>
-                                        </tbody>
-                                    </table>
-                                </div>
-                            ))}
-                        </div>
-                        <div className="mt-4 flex justify-between items-center bg-slate-100 p-3 border-t-2 border-slate-800 font-bold text-lg">
-                            <span>TOTAL ACTIVO</span>
-                            <span>$ {groupedFinancials.assetsTotal.toLocaleString('es-AR', {minimumFractionDigits: 2})}</span>
-                        </div>
-                    </section>
-
-                    {/* PASIVO */}
-                    <section>
-                        <h3 className="text-xl font-bold bg-slate-800 text-white p-2 pl-4 uppercase tracking-widest mb-4">
-                            PASIVO
-                        </h3>
-                        <div className="pl-4 pr-2 space-y-6">
-                            {groupedFinancials.liabilities.map((rubro) => (
-                                <div key={rubro.name}>
-                                    <h4 className="font-bold text-slate-800 uppercase border-b border-slate-300 mb-2">
-                                        {rubro.name}
-                                    </h4>
-                                    <table className="w-full text-sm mb-2">
-                                        <tbody>
-                                            {rubro.accounts.map(acc => (
-                                                <tr key={acc.id} className="border-b border-dashed border-slate-100">
-                                                    <td className="py-1 pl-2 text-slate-600">{acc.name}</td>
-                                                    <td className="py-1 text-right font-mono text-slate-500">
-                                                        {Math.abs(acc.balance).toLocaleString('es-AR', {minimumFractionDigits: 2})}
-                                                    </td>
-                                                </tr>
-                                            ))}
-                                            <tr className="font-bold text-slate-800 bg-slate-50">
-                                                <td className="py-1 pl-2 text-right uppercase text-xs pt-2">Total {rubro.name}</td>
-                                                <td className="py-1 text-right font-mono pt-2">
-                                                    {Math.abs(rubro.total).toLocaleString('es-AR', {minimumFractionDigits: 2})}
-                                                </td>
-                                            </tr>
-                                        </tbody>
-                                    </table>
-                                </div>
-                            ))}
-                            {groupedFinancials.liabilities.length === 0 && (
-                                <p className="italic text-slate-400">Sin Movimientos de Pasivo.</p>
-                            )}
-                        </div>
-                        <div className="mt-4 flex justify-between items-center bg-slate-100 p-3 border-t-2 border-slate-800 font-bold text-lg">
-                            <span>TOTAL PASIVO</span>
-                            <span>$ {groupedFinancials.liabilitiesTotal.toLocaleString('es-AR', {minimumFractionDigits: 2})}</span>
-                        </div>
-                    </section>
-
-                    {/* PATRIMONIO NETO */}
-                    <section>
-                        <h3 className="text-xl font-bold bg-slate-800 text-white p-2 pl-4 uppercase tracking-widest mb-4">
-                            PATRIMONIO NETO
-                        </h3>
-                        <div className="pl-4 pr-2 space-y-6">
-                            {groupedFinancials.equity.map((rubro) => (
-                                <div key={rubro.name}>
-                                    <h4 className="font-bold text-slate-800 uppercase border-b border-slate-300 mb-2">
-                                        {rubro.name}
-                                    </h4>
-                                    <table className="w-full text-sm mb-2">
-                                        <tbody>
-                                            {rubro.accounts.map(acc => (
-                                                <tr key={acc.id} className="border-b border-dashed border-slate-100">
-                                                    <td className="py-1 pl-2 text-slate-600">{acc.name}</td>
-                                                    <td className="py-1 text-right font-mono text-slate-500">
-                                                        {Math.abs(acc.balance).toLocaleString('es-AR', {minimumFractionDigits: 2})}
-                                                    </td>
-                                                </tr>
-                                            ))}
-                                            <tr className="font-bold text-slate-800 bg-slate-50">
-                                                <td className="py-1 pl-2 text-right uppercase text-xs pt-2">Total {rubro.name}</td>
-                                                <td className="py-1 text-right font-mono pt-2">
-                                                    {Math.abs(rubro.total).toLocaleString('es-AR', {minimumFractionDigits: 2})}
-                                                </td>
-                                            </tr>
-                                        </tbody>
-                                    </table>
-                                </div>
-                            ))}
-
-                            {/* Resultado del Ejercicio Injection */}
-                            <div>
-                                <h4 className="font-bold text-slate-800 uppercase border-b border-slate-300 mb-2">
-                                    Resultado del Ejercicio
-                                </h4>
-                                <table className="w-full text-sm">
-                                    <tbody>
-                                         <tr className="font-bold text-slate-800 bg-slate-50">
-                                            <td className="py-1 pl-2 text-right uppercase text-xs pt-2">Ganancia/Pérdida del Periodo</td>
-                                            <td className="py-1 text-right font-mono pt-2">
-                                                {groupedFinancials.netResult.toLocaleString('es-AR', {minimumFractionDigits: 2})}
-                                            </td>
-                                        </tr>
-                                    </tbody>
-                                </table>
-                            </div>
-
-                        </div>
-                        <div className="mt-4 flex justify-between items-center bg-slate-100 p-3 border-t-2 border-slate-800 font-bold text-lg">
-                            <span>TOTAL PATRIMONIO NETO</span>
-                            <span>$ {(groupedFinancials.equityTotal + groupedFinancials.netResult).toLocaleString('es-AR', {minimumFractionDigits: 2})}</span>
-                        </div>
-                    </section>
-                    
-                    {/* TOTAL PASIVO + PN CHECK */}
                     <div className="mt-8 flex justify-between items-center bg-slate-900 text-white p-4 font-bold text-xl uppercase tracking-widest">
-                         <span>Total Pasivo + P.N.</span>
-                         <span>$ {(groupedFinancials.liabilitiesTotal + groupedFinancials.equityTotal + groupedFinancials.netResult).toLocaleString('es-AR', {minimumFractionDigits: 2})}</span>
-                    </div>
-
-                </div>
-                
-                {/* Signatures */}
-                <div className="mt-24 pt-8 border-t border-slate-200 grid grid-cols-3 gap-8 text-center break-inside-avoid">
-                    <div className="pt-8 border-t border-slate-400 mx-4">
-                        <p className="text-xs uppercase font-bold">Presidente</p>
-                    </div>
-                    <div className="pt-8 border-t border-slate-400 mx-4">
-                        <p className="text-xs uppercase font-bold">Síndico</p>
-                    </div>
-                    <div className="pt-8 border-t border-slate-400 mx-4">
-                        <p className="text-xs uppercase font-bold">Auditor Externo</p>
+                         <span>Resultado del Ejercicio</span>
+                         <span>$ {financialHierarchy.netResult.toLocaleString('es-AR', {minimumFractionDigits: 2})}</span>
                     </div>
                 </div>
-
             </div>
           </div>
         )}
 
-        {/* Tab: EXPORT */}
+        {/* EXPORT TAB */}
         {tab === 'EXPORT' && (
-          <div className="flex-1 flex flex-col items-center justify-center p-12 gap-6">
-            <h3 className="text-xl font-bold text-slate-800">Exportar Reportes Finales</h3>
-            <p className="text-slate-500 max-w-lg text-center">
-              Genera los archivos finales para presentar ante la CNV o para archivo interno.
-              Los reportes incluyen las marcas de auditoría y notas generadas.
-            </p>
-            
-            <div className="flex gap-4">
-              <button 
-                onClick={exportToPDF}
-                className="flex items-center gap-3 bg-red-600 hover:bg-red-700 text-white px-6 py-4 rounded-xl shadow-lg hover:shadow-xl transition-all"
-              >
-                <FileText size={24} />
-                <div>
-                  <div className="font-bold">Descargar PDF</div>
-                  <div className="text-xs opacity-80">Formato Presentación</div>
-                </div>
-              </button>
-
-              <button 
-                onClick={exportToExcel}
-                className="flex items-center gap-3 bg-green-600 hover:bg-green-700 text-white px-6 py-4 rounded-xl shadow-lg hover:shadow-xl transition-all"
-              >
-                <FileSpreadsheet size={24} />
-                <div>
-                  <div className="font-bold">Descargar Excel</div>
-                  <div className="text-xs opacity-80">Planillas de Trabajo</div>
-                </div>
-              </button>
-            </div>
+          <div className="flex-1 flex flex-col items-center justify-center p-12 gap-8 text-center">
+             <div className="max-w-xl">
+                <h3 className="text-2xl font-bold text-slate-800 mb-2">Exportar Modelo Final</h3>
+                <p className="text-slate-500">
+                  Genera los archivos respetando estrictamente la jerarquía detectada (Capítulo &gt; Rubro &gt; Subcuentas) y el formato modelo.
+                </p>
+             </div>
+             <div className="grid grid-cols-1 md:grid-cols-2 gap-6 w-full max-w-2xl">
+                <button onClick={exportToPDF} className="group flex flex-col items-center p-8 bg-white border border-slate-200 rounded-xl hover:border-red-200 hover:shadow-xl transition-all cursor-pointer">
+                    <div className="w-16 h-16 bg-red-50 text-red-600 rounded-full flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
+                      <FileText size={32} />
+                    </div>
+                    <h4 className="font-bold text-lg text-slate-800">Modelo PDF</h4>
+                    <p className="text-xs text-slate-400 mt-2">Formato de Presentación Oficial</p>
+                </button>
+                <button onClick={exportToExcel} className="group flex flex-col items-center p-8 bg-white border border-slate-200 rounded-xl hover:border-green-200 hover:shadow-xl transition-all cursor-pointer">
+                    <div className="w-16 h-16 bg-green-50 text-green-600 rounded-full flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
+                      <FileSpreadsheet size={32} />
+                    </div>
+                    <h4 className="font-bold text-lg text-slate-800">Modelo Excel</h4>
+                    <p className="text-xs text-slate-400 mt-2">Editable con Fórmulas y Jerarquía</p>
+                </button>
+             </div>
           </div>
         )}
       </div>

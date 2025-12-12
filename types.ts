@@ -10,13 +10,14 @@ export enum AccountType {
 export interface AccountLine {
   id: string;
   code: string;
-  name: string;
+  name: string; // Subcuenta
   debit: number;
   credit: number;
   balance: number;
   type: AccountType;
-  category: string; // Rubro CNV (e.g., "Caja y Bancos", "Bienes de Uso")
-  isGroup: boolean; // True = Rubro (Header), False = Sub-cuenta (Detail)
+  chapter: string; // Capítulo (e.g., "Activo Corriente", "Pasivo No Corriente")
+  category: string; // Rubro (e.g., "Caja y Bancos", "Bienes de Uso")
+  isGroup: boolean; 
   manualOverride: boolean;
 }
 
@@ -29,7 +30,7 @@ export interface ClientData {
   accounts: AccountLine[];
   files: { name: string; date: string; type: string }[];
   notes: string[];
-  customRegulations?: string; // Stores the extracted rules from the uploaded normative file
+  customRegulations?: string; // Text extracted from the uploaded PDF/Doc
 }
 
 export interface Inconsistency {

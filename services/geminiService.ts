@@ -27,14 +27,16 @@ export const extractRegulatoryRules = async (
           },
           {
             text: `This document contains accounting regulations (CNV/BCRA) or a Chart of Accounts.
-            Analyze it and EXTRACT the hierarchical structure of the Balance Sheet.
+            Analyze it and EXTRACT the hierarchical structure for the Financial Statements.
             
-            Specifically, list:
-            1. The allowed "Rubros" (Categories) for Assets (Activo), Liabilities (Pasivo), and Equity (Patrimonio Neto).
-            2. The grouping rules (which sub-accounts go into which Rubro).
-            3. The exact sorting order required by this document.
+            I need the exact hierarchy:
+            1. CAPÍTULO (Chapter): e.g., "Activo Corriente", "Pasivo No Corriente".
+            2. RUBRO (Category): e.g., "Caja y Bancos", "Deudas Comerciales".
             
-            Return a concise, structured text summary of these rules that I can pass to another AI agent to classify accounts later. Do not include preamble.`
+            Extract the logic of which accounts belong to which Rubro, and which Rubro belongs to which Capítulo.
+            Also, note the sorting order.
+            
+            Return a concise, structured text summary of these rules to guide an AI classifier.`
           }
         ]
       }
@@ -77,11 +79,11 @@ export const parseFinancialDocument = async (
       const csvText = XLSX.utils.sheet_to_csv(worksheet);
 
       contentPart = {
-        text: `Here is the raw data extracted from an accounting spreadsheet (CSV format):
+        text: `Here is the raw data extracted from an accounting file (CSV format):
         
-        ${csvText}
+        ${csvText.substring(0, 30000)} 
         
-        Analyze this data. It represents a Sumas y Saldos (Trial Balance).`
+        Analyze this data. It might be a "Sumas y Saldos" (Trial Balance) OR a "Mayor" (Ledger/Movements).`
       };
     } else {
       contentPart = {
@@ -93,16 +95,19 @@ export const parseFinancialDocument = async (
     }
 
     const prompt = `Act as an expert accounting auditor. 
-    Extract the accounting lines from the provided data. 
-    Return a JSON array where each object has:
-    - 'code' (string, account code if present, otherwise empty string)
-    - 'name' (string, account name)
-    - 'debit' (number, positive value found in Debit/Debe column)
-    - 'credit' (number, positive value found in Credit/Haber column)
-    - 'balance' (number, calculate as Debit - Credit if not explicitly provided).
+    Extract the accounting lines from the provided data.
     
-    Ignore headers, footers, titles, dates, and subtotals. Only extract account detail rows.
-    Ensure numeric values are parsed correctly.`;
+    If the data contains 'Movimientos' (individual transactions), aggregate them to find the final balance for each account.
+    If the data is 'Sumas y Saldos', extract the final balances.
+    
+    Return a JSON array where each object has:
+    - 'code' (string, account code if present)
+    - 'name' (string, account name)
+    - 'debit' (number, final debit balance if asset/expense)
+    - 'credit' (number, final credit balance if liability/revenue)
+    - 'balance' (number, strictly calculated as Debit - Credit).
+    
+    Ignore headers, footers, titles, dates, and subtotals. Only extract account detail rows.`;
 
     const parts = isSpreadsheet ? [contentPart, { text: prompt }] : [contentPart, { text: prompt }];
 
@@ -135,45 +140,44 @@ export const classifyAccounts = async (
   try {
     const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
     
-    const accountList = accounts.slice(0, 300).map((a, i) => ({ id: i, name: a.name, code: a.code, balance: a.balance }));
+    // Split into chunks if too large
+    const accountList = accounts.slice(0, 400).map((a, i) => ({ id: i, name: a.name, code: a.code, balance: a.balance }));
 
-    // Define context: Either Standard CNV or Custom Uploaded
     const standardInstructions = `
-      Task 2: Assign a Standard CNV "Rubro" (Category) to each account. Use these specific names:
-      - For ACTIVO: "Caja y Bancos", "Inversiones", "Créditos por Ventas", "Otros Créditos", "Bienes de Cambio", "Bienes de Uso", "Activos Intangibles".
-      - For PASIVO: "Deudas Comerciales", "Deudas Bancarias", "Deudas Sociales y Fiscales", "Otras Deudas", "Previsiones".
-      - For PATRIMONIO_NETO: "Capital Social", "Reservas", "Resultados Acumulados".
-      - For RESULTADOS: "Ventas", "Costo de Ventas", "Gastos de Administración", "Gastos de Comercialización", "Resultados Financieros".
+      Use standard International/CNV rules.
+      Hierarchy Structure:
+      1. TYPE: ACTIVO, PASIVO, PATRIMONIO_NETO, INGRESOS, EGRESOS.
+      2. CHAPTER (Capítulo): 
+         - Activo: "ACTIVO CORRIENTE", "ACTIVO NO CORRIENTE".
+         - Pasivo: "PASIVO CORRIENTE", "PASIVO NO CORRIENTE".
+         - PN: "PATRIMONIO NETO".
+      3. CATEGORY (Rubro): 
+         - "Caja y Bancos", "Inversiones", "Créditos", "Bienes de Cambio", "Bienes de Uso", "Deudas", "Previsiones", etc.
     `;
 
     const customInstructions = customRegulations ? `
-      *** URGENT: USE THE FOLLOWING CUSTOM REGULATION RULES FOR CLASSIFICATION ***
+      *** URGENT: FOLLOW THESE CUSTOM REGULATORY RULES STRICTLY ***
       ${customRegulations}
       
-      Task 2: Assign the "Rubro" (Category) strictly based on the rules above. 
-      Only use Rubro names defined in the custom text above.
+      Classify every account into the Chapter (Capítulo) and Category (Rubro) defined in the text above.
     ` : standardInstructions;
 
     const response = await ai.models.generateContent({
       model: 'gemini-2.5-flash',
-      contents: `You are a Senior Accountant auditing a Balance Sheet.
+      contents: `You are a Senior Accountant preparing a Financial Statement.
       
-      Task 1: Classify each account into these Chapters:
-      - ACTIVO
-      - PASIVO
-      - PATRIMONIO_NETO
-      - INGRESOS
-      - EGRESOS
-
+      Task: Classify each account provided into a 3-level hierarchy based on the rules below.
+      
       ${customInstructions}
 
-      Task 3: Identify Structure.
-      - If the line is the Header/Total itself (e.g., "TOTAL CAJA Y BANCOS"), set 'isGroup' to TRUE.
-      - If it is a sub-account, set 'isGroup' to FALSE.
-
-      Return a JSON array of objects with property 'id' (matching input), 'type' (string), 'category' (string), and 'isGroup' (boolean).
+      Return a JSON array of objects. Each object must have:
+      - 'id' (matching input id)
+      - 'type' (Enum: ACTIVO, PASIVO, PATRIMONIO_NETO, INGRESOS, EGRESOS)
+      - 'chapter' (String, The Broad Chapter, e.g., "ACTIVO CORRIENTE")
+      - 'category' (String, The Specific Rubro, e.g., "CAJA Y BANCOS")
+      - 'isGroup' (Boolean, true only if the line itself is a header, usually false for account lists).
       
-      Input Data:
+      Input Accounts:
       ${JSON.stringify(accountList)}
       `,
       config: {
@@ -181,13 +185,14 @@ export const classifyAccounts = async (
       }
     });
 
-    const classificationMap: Record<number, { type: string, category: string, isGroup: boolean }> = {};
+    const classificationMap: Record<number, { type: string, chapter: string, category: string, isGroup: boolean }> = {};
     const result = JSON.parse(cleanJsonString(response.text || "[]"));
     
     result.forEach((item: any) => {
       classificationMap[item.id] = { 
         type: item.type, 
-        category: item.category || 'Otros', // Fallback
+        chapter: item.chapter ? item.chapter.toUpperCase() : 'SIN CAPÍTULO',
+        category: item.category ? item.category.toUpperCase() : 'OTROS',
         isGroup: item.isGroup 
       };
     });
@@ -200,6 +205,7 @@ export const classifyAccounts = async (
       credit: acc.credit || 0,
       balance: acc.balance || (acc.debit || 0) - (acc.credit || 0),
       type: (classificationMap[index]?.type as AccountType) || AccountType.UNCLASSIFIED,
+      chapter: classificationMap[index]?.chapter || '',
       category: classificationMap[index]?.category || 'Sin Clasificar',
       isGroup: classificationMap[index]?.isGroup || false,
       manualOverride: false
@@ -215,6 +221,7 @@ export const classifyAccounts = async (
       credit: acc.credit || 0,
       balance: acc.balance || 0,
       type: AccountType.UNCLASSIFIED,
+      chapter: 'ERROR',
       category: 'Error',
       isGroup: false,
       manualOverride: false
@@ -231,7 +238,6 @@ export const fetchRegulatoryUpdates = async (): Promise<RegulatoryUpdate[]> => {
       model: 'gemini-2.5-flash',
       contents: `Find the latest regulations, circulars, or news from BCRA (Banco Central de la República Argentina) and CNV (Comisión Nacional de Valores) relevant for today, ${today}. 
       Focus on norms affecting financial reporting, balance sheets, and audit criteria.
-      If no specific news today, get the most recent ones from this week.
       `,
       config: {
         tools: [{ googleSearch: {} }]
